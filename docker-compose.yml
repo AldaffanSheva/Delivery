@@ -1,0 +1,41 @@
+# Local development compose file.
+#
+# Usage:
+#   1. Drop your SSH private key into ./keys/id_rsa (chmod 600)
+#   2. `docker compose up --build`
+#   3. API listens on http://localhost:4000
+#
+# The SQLite database lives in the `db-data` named volume so it survives
+# container restarts.
+
+services:
+  api:
+    build: ./backend
+    container_name: monitoring-api
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      LOG_LEVEL: info
+      CORS_ORIGIN: "*"
+      DB_PATH: /data/monitoring.db
+      SSH_PRIVATE_KEY_PATH: /keys/id_rsa
+      SSH_DEFAULT_USER: root
+      SSH_DEFAULT_PORT: 22
+      POLL_INTERVAL_MS: 10000
+      DIGIPOS_INTERVAL_MS: 60000
+      DIGIPOS_BASE_URL: https://digipos.telkomsel.com/simcardchecking/
+    ports:
+      - "4000:4000"
+    volumes:
+      - db-data:/data
+      - ./keys:/keys:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4000/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  db-data:
