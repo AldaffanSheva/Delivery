@@ -1,0 +1,9 @@
+node_modules
+npm-debug.log
+.env
+.env.*
+tests
+coverage
+*.md
+Dockerfile
+.dockerignore

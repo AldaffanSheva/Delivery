@@ -1,0 +1,1647 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Monitoring Dashboard</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📡</text></svg>" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Inter', 'ui-sans-serif', 'system-ui'] },
+          animation: { 'pulse-slow': 'pulse 3s cubic-bezier(0.4,0,0.6,1) infinite' },
+        },
+      },
+    };
+  </script>
+  <link href="https://rsms.me/inter/inter.css" rel="stylesheet" />
+  <style>
+    body { font-family: 'Inter', system-ui, -apple-system, sans-serif; }
+    ::-webkit-scrollbar { width: 10px; height: 10px; }
+    ::-webkit-scrollbar-track { background: #020617; }
+    ::-webkit-scrollbar-thumb { background: #334155; border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: #475569; }
+    .recharts-cartesian-axis-tick text { fill: #94a3b8 !important; font-size: 11px; }
+    .recharts-tooltip-wrapper .recharts-default-tooltip {
+      background: #0f172a !important;
+      border: 1px solid #1e293b !important;
+      border-radius: 6px !important;
+    }
+    .recharts-tooltip-label, .recharts-tooltip-item { color: #cbd5e1 !important; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-200 min-h-screen antialiased">
+  <div id="root"></div>
+
+  <script type="module">
+  import React, { useState, useEffect, useCallback, useMemo, useRef } from 'https://esm.sh/react@18.3.1';
+  import { createRoot } from 'https://esm.sh/react-dom@18.3.1/client';
+  import htm from 'https://esm.sh/htm@3.1.1';
+  import {
+    ResponsiveContainer, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip,
+    BarChart, Bar, Legend,
+  } from 'https://esm.sh/recharts@2.12.7?deps=react@18.3.1,react-dom@18.3.1';
+
+  const html = htm.bind(React.createElement);
+  const { Fragment } = React;
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Helpers
+  // ──────────────────────────────────────────────────────────────────────────
+  const POLL_MS = 8000;
+
+  const fmtBytes = (n) => {
+    if (n == null || !Number.isFinite(n)) return '—';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    let v = n;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i += 1; }
+    return `${v.toFixed(i === 0 ? 0 : 2)} ${u[i]}`;
+  };
+  const fmtBps = (n) => (n == null ? '—' : `${fmtBytes(n)}/s`);
+  const fmtPct = (n) => (n == null || !Number.isFinite(n) ? '—' : `${n.toFixed(1)}%`);
+  const timeAgo = (iso) => {
+    if (!iso) return '—';
+    const dt = (Date.now() - new Date(iso).getTime()) / 1000;
+    if (dt < 60) return `${Math.max(0, Math.round(dt))}s ago`;
+    if (dt < 3600) return `${Math.round(dt / 60)}m ago`;
+    return `${Math.round(dt / 3600)}h ago`;
+  };
+  // Wall-clock formatter for "data was last polled at HH:MM" strings on each
+  // device card. Backend ticks fire on clock boundaries (`0,30 * * * *` for
+  // metrics, `*/5 * * * *` for reach), so this is meaningful — every device
+  // will show the same minute after a tick.
+  const fmtClock = (iso) => {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '—';
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+  };
+  const cls = (...xs) => xs.filter(Boolean).join(' ');
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      headers: { 'content-type': 'application/json' },
+      ...opts,
+      body: opts.body && typeof opts.body !== 'string' ? JSON.stringify(opts.body) : opts.body,
+    });
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!res.ok) {
+      const err = new Error((data && data.message) || res.statusText);
+      err.status = res.status;
+      err.payload = data;
+      throw err;
+    }
+    return data;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Tiny UI primitives
+  // ──────────────────────────────────────────────────────────────────────────
+  const Card = ({ children, className }) => html`
+    <div className=${cls('bg-slate-900 border border-slate-800 rounded-lg', className)}>
+      ${children}
+    </div>
+  `;
+
+  const Button = ({ variant = 'default', size = 'md', children, className, ...rest }) => {
+    const base = 'inline-flex items-center justify-center gap-1.5 font-medium rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-sky-500/40';
+    const variants = {
+      default: 'bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700',
+      primary: 'bg-sky-600 hover:bg-sky-500 text-white',
+      danger: 'bg-rose-600 hover:bg-rose-500 text-white',
+      ghost: 'bg-transparent hover:bg-slate-800 text-slate-300 border border-transparent hover:border-slate-700',
+      success: 'bg-emerald-600 hover:bg-emerald-500 text-white',
+    };
+    const sizes = { sm: 'px-2 py-1 text-xs', md: 'px-3 py-1.5 text-sm', lg: 'px-4 py-2 text-sm' };
+    return html`
+      <button className=${cls(base, variants[variant], sizes[size], className)} ...${rest}>${children}</button>
+    `;
+  };
+
+  const Badge = ({ tone = 'slate', children, dot = false, title }) => {
+    const tones = {
+      slate: 'bg-slate-800 text-slate-300 border-slate-700',
+      emerald: 'bg-emerald-900/40 text-emerald-300 border-emerald-700/50',
+      rose: 'bg-rose-900/40 text-rose-300 border-rose-700/50',
+      amber: 'bg-amber-900/40 text-amber-300 border-amber-700/50',
+      sky: 'bg-sky-900/40 text-sky-300 border-sky-700/50',
+    };
+    const dotTones = { emerald: 'bg-emerald-400', rose: 'bg-rose-400', amber: 'bg-amber-400', sky: 'bg-sky-400', slate: 'bg-slate-400' };
+    return html`
+      <span title=${title} className=${cls('inline-flex items-center gap-1.5 px-2 py-0.5 text-xs font-medium border rounded-full', tones[tone])}>
+        ${dot && html`<span className=${cls('w-1.5 h-1.5 rounded-full', dotTones[tone], tone === 'emerald' && 'animate-pulse-slow')}/>`}
+        ${children}
+      </span>
+    `;
+  };
+
+  const ProgressBar = ({ value, max = 100, tone = 'sky' }) => {
+    const pct = Math.max(0, Math.min(100, (value / max) * 100));
+    const tones = { sky: 'bg-sky-500', emerald: 'bg-emerald-500', amber: 'bg-amber-500', rose: 'bg-rose-500' };
+    const autoTone = pct > 90 ? 'rose' : pct > 75 ? 'amber' : tone;
+    return html`
+      <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+        <div className=${cls('h-full transition-all', tones[autoTone])} style=${{ width: `${pct}%` }}/>
+      </div>
+    `;
+  };
+
+  const Modal = ({ open, onClose, title, children, size = 'md' }) => {
+    if (!open) return null;
+    const sizes = { sm: 'max-w-md', md: 'max-w-2xl', lg: 'max-w-4xl', xl: 'max-w-6xl' };
+    return html`
+      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm" onClick=${onClose}>
+        <div className=${cls('w-full bg-slate-900 border border-slate-800 rounded-xl shadow-2xl', sizes[size])} onClick=${(e) => e.stopPropagation()}>
+          <div className="flex items-center justify-between px-5 py-3 border-b border-slate-800">
+            <h2 className="text-base font-semibold text-slate-100">${title}</h2>
+            <button onClick=${onClose} className="text-slate-400 hover:text-slate-200 text-xl leading-none">×</button>
+          </div>
+          <div className="p-5 max-h-[75vh] overflow-y-auto">${children}</div>
+        </div>
+      </div>
+    `;
+  };
+
+  const Field = ({ label, children, hint }) => html`
+    <label className="block">
+      <span className="block text-xs font-medium text-slate-400 mb-1">${label}</span>
+      ${children}
+      ${hint && html`<span className="block text-xs text-slate-500 mt-1">${hint}</span>`}
+    </label>
+  `;
+
+  const Input = ({ className, ...rest }) => html`
+    <input className=${cls('w-full bg-slate-950 border border-slate-700 rounded-md px-3 py-1.5 text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500/40', className)} ...${rest}/>
+  `;
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Add / Edit Device form
+  // ──────────────────────────────────────────────────────────────────────────
+  const emptyDevice = {
+    projectName: '',
+    location: '',
+    vpnIp: '',
+    sshUser: 'root',
+    sshPort: 22,
+    authMethod: 'key',
+    password: '',
+    sudoPassword: '',
+    digiposCodes: '',
+    interfaces: 'tun0,eth0',
+    anydeskUnit: 'anydesk',
+  };
+
+  function DeviceForm({ initial, onSubmit, onCancel, submitLabel = 'Save', projects = [], onAddProject }) {
+    const [form, setForm] = useState(() => ({ ...emptyDevice, ...(initial || {}),
+      digiposCodes: (initial?.digiposCodes || []).join(', '),
+      interfaces: (initial?.interfaces || ['tun0','eth0']).join(', '),
+      // Never preload the sudo password into the form — backend doesn't even
+      // return it. Empty string here means "keep existing" on edit.
+      sudoPassword: '',
+    }));
+    const [busy, setBusy] = useState(false);
+    const [err, setErr] = useState(null);
+
+    const update = (k) => (ev) => setForm((f) => ({ ...f, [k]: ev.target.value }));
+
+    const submit = async (ev) => {
+      ev.preventDefault();
+      setBusy(true); setErr(null);
+      try {
+        const payload = {
+          projectName: form.projectName.trim(),
+          location: form.location.trim() || null,
+          vpnIp: form.vpnIp.trim(),
+          sshUser: form.sshUser.trim() || 'root',
+          sshPort: parseInt(form.sshPort, 10) || 22,
+          authMethod: form.authMethod,
+          digiposCodes: form.digiposCodes.split(',').map(s => s.trim()).filter(Boolean),
+          interfaces: form.interfaces.split(',').map(s => s.trim()).filter(Boolean),
+          anydeskUnit: form.anydeskUnit.trim() || 'anydesk',
+        };
+        if (form.authMethod === 'password' && form.password) payload.password = form.password;
+        if (form.sudoPassword) payload.sudoPassword = form.sudoPassword;
+        await onSubmit(payload);
+      } catch (e) {
+        setErr(e.message || 'failed');
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    // Project Name is now a dropdown of registered projects (no longer free
+    // text). If the operator wants a project that doesn't exist yet, they
+    // click the "+ New project…" entry which opens the Projects modal.
+    const projectOptions = projects && projects.length
+      ? projects
+      : (initial?.projectName ? [{ name: initial.projectName }] : []);
+    return html`
+      <form onSubmit=${submit} className="space-y-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <${Field}
+            label="Project Name *"
+            hint=${projectOptions.length === 0
+              ? 'Belum ada project terdaftar — klik "+ Project" di header untuk membuat satu dulu.'
+              : 'Pilih dari project yang sudah didaftarkan.'}
+          >
+            <select
+              required
+              value=${form.projectName}
+              onChange=${(e) => {
+                if (e.target.value === '__new__') {
+                  if (typeof onAddProject === 'function') onAddProject();
+                  return;
+                }
+                setForm((f) => ({ ...f, projectName: e.target.value }));
+              }}
+              className="w-full bg-slate-950 border border-slate-700 rounded-md px-3 py-1.5 text-sm text-slate-200 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500/40"
+            >
+              <option value="" disabled>— pilih project —</option>
+              ${projectOptions.map((p) => html`
+                <option key=${p.name} value=${p.name}>${p.name}</option>
+              `)}
+              ${typeof onAddProject === 'function' && html`
+                <option value="__new__">+ New project…</option>
+              `}
+            </select>
+          <//>
+          <${Field} label="Location">
+            <${Input} value=${form.location} onChange=${update('location')} placeholder="Surabaya"/>
+          <//>
+          <${Field} label="VPN IP / Host *" hint="dipakai untuk koneksi SSH">
+            <${Input} required value=${form.vpnIp} onChange=${update('vpnIp')} placeholder="10.8.0.12" disabled=${!!initial}/>
+          <//>
+          <${Field} label="SSH User">
+            <${Input} value=${form.sshUser} onChange=${update('sshUser')}/>
+          <//>
+          <${Field} label="SSH Port">
+            <${Input} type="number" value=${form.sshPort} onChange=${update('sshPort')}/>
+          <//>
+          <${Field} label="Auth Method">
+            <select value=${form.authMethod} onChange=${update('authMethod')} className="w-full bg-slate-950 border border-slate-700 rounded-md px-3 py-1.5 text-sm">
+              <option value="key">SSH Key (recommended)</option>
+              <option value="password">Password</option>
+            </select>
+          <//>
+          ${form.authMethod === 'password' && html`
+            <${Field} label="Password" hint="disimpan base64 di SQLite — hanya untuk dev">
+              <${Input} type="password" value=${form.password} onChange=${update('password')} placeholder=${initial ? '(leave empty to keep)' : ''}/>
+            <//>
+          `}
+          <${Field} label="Sudo Password" hint=${
+            initial?.hasSudoPassword
+              ? 'sudah ter-set — kosongkan untuk dipertahankan, isi untuk overwrite'
+              : 'opsional, dipakai untuk monitor docker & root crontab via sudo -S (base64 di SQLite, dev only)'
+          }>
+            <${Input} type="password" value=${form.sudoPassword} onChange=${update('sudoPassword')} placeholder=${initial?.hasSudoPassword ? '(leave empty to keep)' : 'password sudo device'}/>
+          <//>
+          <${Field} label="AnyDesk systemd unit">
+            <${Input} value=${form.anydeskUnit} onChange=${update('anydeskUnit')}/>
+          <//>
+        </div>
+        <${Field} label="Digipos Codes" hint="comma-separated, contoh: ABC123, DEF456">
+          <${Input} value=${form.digiposCodes} onChange=${update('digiposCodes')} placeholder="ABC123, DEF456"/>
+        <//>
+        <${Field} label="Network Interfaces" hint="comma-separated, contoh: tun0, eth0">
+          <${Input} value=${form.interfaces} onChange=${update('interfaces')}/>
+        <//>
+        ${err && html`<div className="text-rose-400 text-sm bg-rose-950/30 border border-rose-900/50 rounded px-3 py-2">${err}</div>`}
+        <div className="flex justify-end gap-2 pt-2">
+          <${Button} type="button" variant="ghost" onClick=${onCancel}>Cancel<//>
+          <${Button} type="submit" variant="primary" disabled=${busy}>${busy ? 'Saving…' : submitLabel}<//>
+        </div>
+      </form>
+    `;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Sub-panels of the device card
+  // ──────────────────────────────────────────────────────────────────────────
+  function UtilizationPanel({ util }) {
+    if (!util || util.error) return html`<div className="text-slate-500 text-sm">Utilization unavailable${util?.error && ` — ${util.error}`}</div>`;
+    const cpu = util.cpu || {};
+    const ram = util.ram || {};
+    return html`
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="text-xs text-slate-400">CPU${cpu.cores != null ? ` (${cpu.cores} cores)` : ''}</span>
+            <span className="text-sm font-medium text-slate-200">${fmtPct(cpu.percent)}</span>
+          </div>
+          <${ProgressBar} value=${cpu.percent ?? 0}/>
+        </div>
+        <div>
+          <div className="flex items-center justify-between mb-1.5">
+            <span className="text-xs text-slate-400">RAM${ram.total ? ` (${ram.total})` : ''}</span>
+            <span className="text-sm font-medium text-slate-200">${fmtPct(ram.percent)}</span>
+          </div>
+          <${ProgressBar} value=${ram.percent ?? 0}/>
+          ${ram.display && html`<div className="text-xs text-slate-500 mt-1 font-mono">${ram.display}</div>`}
+        </div>
+        ${(util.gpu || []).map((g, i) => html`
+          <div key=${i}>
+            <div className="flex items-center justify-between mb-1.5">
+              <span className="text-xs text-slate-400">GPU ${i}</span>
+              <span className="text-sm font-medium text-slate-200">${fmtPct(g.utilPct)}</span>
+            </div>
+            <${ProgressBar} value=${g.utilPct ?? 0}/>
+            <div className="text-xs text-slate-500 mt-1">VRAM: ${g.memUsedMB} / ${g.memTotalMB} MB (${fmtPct(g.memPct)})</div>
+          </div>
+        `)}
+        <div className=${(util.gpu || []).length === 0 ? '' : 'sm:col-span-2'}>
+          <div className="text-xs text-slate-400 mb-1.5">Storage</div>
+          <div className="space-y-1.5">
+            ${(util.storage || []).map((d, i) => {
+              const isAggregate = d.source === 'aggregate' || d.mount === 'HDD-TOTAL';
+              const label = isAggregate
+                ? `HDD total${d.count ? ` (${d.count} disks)` : ''}`
+                : `${d.mount} · ${d.type || d.fstype || 'disk'}`;
+              return html`
+                <div key=${i} className="text-xs">
+                  <div className="flex items-center justify-between mb-0.5">
+                    <span className="text-slate-400">
+                      <span className="font-mono">${label}</span>
+                    </span>
+                    <span className="text-slate-300">${fmtBytes(d.usedBytes)} / ${fmtBytes(d.sizeBytes)} (${fmtPct(d.usedPct)})</span>
+                  </div>
+                  <${ProgressBar} value=${d.usedPct ?? 0}/>
+                </div>
+              `;
+            })}
+            ${(util.storage || []).length === 0 && html`<div className="text-xs text-slate-500">no storage info</div>`}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function ProcessesPanel({ procs, onShowPm2, onShowDocker }) {
+    if (!procs || procs.error) return html`<div className="text-slate-500 text-sm">Processes unavailable${procs?.error && ` — ${procs.error}`}</div>`;
+    // "running / total" tile. Tone goes red when total > 0 but running < total
+    // (i.e. some service is down), green when all running, slate when nothing
+    // is registered at all. The whole tile is clickable when an onClick is
+    // provided — opens the raw `sudo pm2 status` / `sudo docker ps` modal.
+    const Tile = ({ icon, label, running, total, hint, onClick, clickHint }) => {
+      const allUp = total > 0 && running === total;
+      const someDown = total > 0 && running < total;
+      const tone = allUp ? 'emerald' : someDown ? 'rose' : 'slate';
+      const interactive = typeof onClick === 'function';
+      return html`
+        <button
+          type="button"
+          onClick=${onClick}
+          disabled=${!interactive}
+          title=${interactive ? clickHint : undefined}
+          className=${cls(
+            'flex w-full items-center justify-between bg-slate-950/50 border border-slate-800 rounded-md px-3 py-2 text-left',
+            interactive && 'hover:bg-slate-900/70 hover:border-slate-700 cursor-pointer transition-colors',
+          )}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-lg">${icon}</span>
+            <div className="min-w-0">
+              <div className="text-sm text-slate-300">${label}${interactive && html`<span className="ml-1 text-slate-500 text-xs">›</span>`}</div>
+              ${hint && html`<div className="text-[10px] text-slate-500 truncate">${hint}</div>`}
+            </div>
+          </div>
+          <${Badge} tone=${tone}>
+            <span className="font-mono">${running} / ${total}</span>
+          <//>
+        </button>
+      `;
+    };
+    const pm2 = procs.pm2 || { running: 0, total: 0 };
+    const docker = procs.docker || { running: 0, total: 0 };
+    return html`
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <${Tile} icon="📦" label="PM2 services" running=${pm2.running} total=${pm2.total} hint="online / total · click for sudo pm2 status" onClick=${onShowPm2} clickHint="View 'sudo pm2 status' output"/>
+        <${Tile} icon="🐳" label="Docker containers" running=${docker.running} total=${docker.total} hint="running / total · click for sudo docker ps" onClick=${onShowDocker} clickHint="View 'sudo docker ps' output"/>
+      </div>
+    `;
+  }
+
+  function NetworkPanel({ net, deviceId, onNethogs }) {
+    if (!net || net.error) return html`<div className="text-slate-500 text-sm">Network unavailable${net?.error && ` — ${net.error}`}</div>`;
+    const ifaces = net.interfaces || {};
+    return html`
+      <div className="space-y-3">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          ${Object.entries(ifaces).map(([name, x]) => x.missing ? html`
+            <div key=${name} className="bg-slate-950/50 border border-slate-800 rounded-md px-3 py-2 text-sm">
+              <span className="font-mono text-slate-300">${name}</span>
+              <span className="text-rose-400 ml-2">missing</span>
+            </div>
+          ` : html`
+            <div key=${name} className="bg-slate-950/50 border border-slate-800 rounded-md px-3 py-2">
+              <div className="flex items-center justify-between mb-1">
+                <span className="font-mono text-sm text-slate-200">${name}</span>
+                <span className="text-xs text-slate-500">${fmtBytes(x.rxBytesCumulative + x.txBytesCumulative)} total</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div>
+                  <span className="text-slate-500">↓ RX </span>
+                  <span className="text-emerald-400">${fmtBps(x.rxBps)}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">↑ TX </span>
+                  <span className="text-sky-400">${fmtBps(x.txBps)}</span>
+                </div>
+              </div>
+            </div>
+          `)}
+        </div>
+        <${Button} size="sm" variant="ghost" onClick=${() => onNethogs(deviceId)}>📊 Run nethogs (3s)<//>
+      </div>
+    `;
+  }
+
+  function DigiposPanel({ deviceId }) {
+    const [data, setData] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
+
+    const load = useCallback(async () => {
+      try {
+        const d = await api(`/api/monitor/${deviceId}/digipos`);
+        setData(d);
+      } catch (e) { setData({ error: e.message }); }
+      finally { setLoading(false); }
+    }, [deviceId]);
+
+    useEffect(() => { load(); const t = setInterval(load, 60_000); return () => clearInterval(t); }, [load]);
+
+    const forceRefresh = async () => {
+      setRefreshing(true);
+      try { await api(`/api/monitor/${deviceId}/digipos/refresh`, { method: 'POST' }); await load(); }
+      finally { setRefreshing(false); }
+    };
+
+    if (loading) return html`<div className="text-slate-500 text-sm">Loading Digipos…</div>`;
+    if (data?.error) return html`<div className="text-rose-400 text-sm">${data.error}</div>`;
+    const codes = Object.entries(data || {});
+    if (!codes.length) return html`<div className="text-slate-500 text-sm">No Digipos codes configured for this device.</div>`;
+
+    return html`
+      <div className="space-y-3">
+        <div className="flex justify-end">
+          <${Button} size="sm" variant="ghost" onClick=${forceRefresh} disabled=${refreshing}>
+            ${refreshing ? 'Refreshing…' : '↻ Refresh now'}
+          <//>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          ${codes.map(([code, q]) => {
+            const remain = q.quotaRemainBytes;
+            const total = q.quotaTotalBytes;
+            const pct = remain != null && total ? (remain / total) * 100 : null;
+            return html`
+              <div key=${code} className=${cls('bg-slate-950/50 border rounded-md px-3 py-2.5', q.stale ? 'border-amber-800/50' : 'border-slate-800')}>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-mono text-xs text-slate-400">${code}</span>
+                  ${q.stale ? html`<${Badge} tone="amber" dot=${true}>stale<//>` : q.ok === false ? html`<${Badge} tone="rose" dot=${true}>error<//>` : html`<${Badge} tone="emerald" dot=${true}>live<//>`}
+                </div>
+                ${q.msisdn && html`<div className="text-sm text-slate-200 font-medium">${q.msisdn}</div>`}
+                ${q.quotaLabel && html`<div className="text-xs text-slate-500 mb-1.5">${q.quotaLabel}</div>`}
+                ${remain != null ? html`
+                  <div className="flex items-baseline justify-between text-sm">
+                    <span className="text-emerald-400 font-semibold">${fmtBytes(remain)}</span>
+                    ${total ? html`<span className="text-xs text-slate-500">of ${fmtBytes(total)}</span>` : null}
+                  </div>
+                  ${pct != null && html`<div className="mt-1.5"><${ProgressBar} value=${pct} tone="emerald"/></div>`}
+                ` : html`<div className="text-slate-500 text-sm">No quota data</div>`}
+                ${q.expiresAt && html`<div className="text-xs text-slate-500 mt-2">expires: ${q.expiresAt}</div>`}
+                ${q.error && html`<div className="text-xs text-rose-400 mt-1">${q.error}</div>`}
+              </div>
+            `;
+          })}
+        </div>
+      </div>
+    `;
+  }
+
+  function UsageChart({ deviceId }) {
+    const [usage, setUsage] = useState(null);
+
+    useEffect(() => {
+      let cancelled = false;
+      const load = async () => {
+        try {
+          const u = await api(`/api/monitor/${deviceId}/usage?days=7`);
+          if (!cancelled) setUsage(u);
+        } catch { /* ignore */ }
+      };
+      load();
+      const t = setInterval(load, 30_000);
+      return () => { cancelled = true; clearInterval(t); };
+    }, [deviceId]);
+
+    if (!usage) return html`<div className="text-slate-500 text-sm">Loading usage…</div>`;
+
+    const todayCombined = (usage.today?.total?.combinedBytes) || 0;
+    const todayRx = (usage.today?.total?.rxBytes) || 0;
+    const todayTx = (usage.today?.total?.txBytes) || 0;
+
+    // Build daily total per day from the daily array
+    const byDay = {};
+    for (const r of usage.daily || []) {
+      if (!byDay[r.day]) byDay[r.day] = { day: r.day.slice(5), rx: 0, tx: 0 };
+      byDay[r.day].rx += r.rx_bytes;
+      byDay[r.day].tx += r.tx_bytes;
+    }
+    const dailyData = Object.values(byDay).map(d => ({ day: d.day, RX: d.rx, TX: d.tx, Total: d.rx + d.tx }));
+
+    // Hourly: aggregate across interfaces
+    const byHour = {};
+    for (const r of usage.hourly || []) {
+      const h = (r.hour || '').slice(11, 16); // HH:MM
+      if (!byHour[r.hour]) byHour[r.hour] = { hour: h, RX: 0, TX: 0 };
+      byHour[r.hour].RX += r.rx_delta || 0;
+      byHour[r.hour].TX += r.tx_delta || 0;
+    }
+    const hourlyData = Object.values(byHour);
+
+    return html`
+      <div className="space-y-3">
+        <div className="grid grid-cols-3 gap-2 text-center">
+          <div className="bg-slate-950/50 border border-slate-800 rounded-md py-2">
+            <div className="text-xs text-slate-500">Today total</div>
+            <div className="text-lg font-semibold text-slate-100">${fmtBytes(todayCombined)}</div>
+          </div>
+          <div className="bg-slate-950/50 border border-slate-800 rounded-md py-2">
+            <div className="text-xs text-slate-500">↓ RX</div>
+            <div className="text-lg font-semibold text-emerald-400">${fmtBytes(todayRx)}</div>
+          </div>
+          <div className="bg-slate-950/50 border border-slate-800 rounded-md py-2">
+            <div className="text-xs text-slate-500">↑ TX</div>
+            <div className="text-lg font-semibold text-sky-400">${fmtBytes(todayTx)}</div>
+          </div>
+        </div>
+        ${hourlyData.length > 1 && html`
+          <div>
+            <div className="text-xs text-slate-400 mb-1">Last 24h (per hour, all interfaces)</div>
+            <div style=${{ width: '100%', height: 140 }}>
+              <${ResponsiveContainer}>
+                <${AreaChart} data=${hourlyData} margin=${{ top: 5, right: 5, left: -20, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id=${`rxg-${deviceId}`} x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#10b981" stopOpacity=${0.5}/>
+                      <stop offset="100%" stopColor="#10b981" stopOpacity=${0}/>
+                    </linearGradient>
+                    <linearGradient id=${`txg-${deviceId}`} x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#0ea5e9" stopOpacity=${0.5}/>
+                      <stop offset="100%" stopColor="#0ea5e9" stopOpacity=${0}/>
+                    </linearGradient>
+                  </defs>
+                  <${CartesianGrid} stroke="#1e293b" strokeDasharray="3 3"/>
+                  <${XAxis} dataKey="hour" tick=${{ fontSize: 10 }}/>
+                  <${YAxis} tickFormatter=${fmtBytes} tick=${{ fontSize: 10 }}/>
+                  <${Tooltip} formatter=${(v) => fmtBytes(v)}/>
+                  <${Area} type="monotone" dataKey="RX" stroke="#10b981" fill=${`url(#rxg-${deviceId})`}/>
+                  <${Area} type="monotone" dataKey="TX" stroke="#0ea5e9" fill=${`url(#txg-${deviceId})`}/>
+                <//>
+              <//>
+            </div>
+          </div>
+        `}
+        ${dailyData.length > 0 && html`
+          <div>
+            <div className="text-xs text-slate-400 mb-1">Last ${dailyData.length} days (per day)</div>
+            <div style=${{ width: '100%', height: 140 }}>
+              <${ResponsiveContainer}>
+                <${BarChart} data=${dailyData} margin=${{ top: 5, right: 5, left: -20, bottom: 0 }}>
+                  <${CartesianGrid} stroke="#1e293b" strokeDasharray="3 3"/>
+                  <${XAxis} dataKey="day" tick=${{ fontSize: 10 }}/>
+                  <${YAxis} tickFormatter=${fmtBytes} tick=${{ fontSize: 10 }}/>
+                  <${Tooltip} formatter=${(v) => fmtBytes(v)}/>
+                  <${Legend} wrapperStyle=${{ fontSize: 11 }}/>
+                  <${Bar} dataKey="RX" stackId="a" fill="#10b981"/>
+                  <${Bar} dataKey="TX" stackId="a" fill="#0ea5e9"/>
+                <//>
+              <//>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Cronjob & Nethogs modals
+  // ──────────────────────────────────────────────────────────────────────────
+  function CronjobModal({ deviceId, open, onClose }) {
+    const [data, setData] = useState(null);
+    const [loading, setLoading] = useState(false);
+    useEffect(() => {
+      if (!open) return;
+      setLoading(true);
+      api(`/api/monitor/${deviceId}/cronjobs`).then(setData).catch(e => setData({ error: e.message })).finally(() => setLoading(false));
+    }, [open, deviceId]);
+    return html`
+      <${Modal} open=${open} onClose=${onClose} title="Cronjobs" size="lg">
+        ${loading ? html`<div className="text-slate-400">Loading…</div>` : data?.error ? html`<div className="text-rose-400">${data.error}</div>` : data && html`
+          <div className="space-y-4 font-mono text-xs">
+            <div>
+              <div className="text-slate-400 font-sans text-sm mb-1">Root crontab <span className="text-slate-500">(sudo crontab -l -u root)</span></div>
+              <pre className="bg-slate-950 border border-slate-800 rounded p-3 text-slate-300 whitespace-pre-wrap">${data.rootCrontab || '(empty / not permitted)'}</pre>
+            </div>
+            <div>
+              <div className="text-slate-400 font-sans text-sm mb-1">User crontab <span className="text-slate-500">${data.sshUser ? `(${data.sshUser})` : ''}</span></div>
+              <pre className="bg-slate-950 border border-slate-800 rounded p-3 text-slate-300 whitespace-pre-wrap">${data.userCrontab || '(empty)'}</pre>
+            </div>
+          </div>
+        `}
+      <//>
+    `;
+  }
+
+  function NethogsModal({ deviceId, open, onClose }) {
+    const [data, setData] = useState(null);
+    const [loading, setLoading] = useState(false);
+    useEffect(() => {
+      if (!open) return;
+      setLoading(true);
+      api(`/api/monitor/${deviceId}/nethogs?seconds=3`).then(setData).catch(e => setData({ error: e.message })).finally(() => setLoading(false));
+    }, [open, deviceId]);
+    return html`
+      <${Modal} open=${open} onClose=${onClose} title="nethogs (3s sample)" size="lg">
+        ${loading ? html`<div className="text-slate-400">Sampling for 3 seconds…</div>` :
+          data?.error ? html`<div className="text-rose-400">${data.error}</div>` : data && html`
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2 text-center">
+              <div className="bg-slate-950/50 border border-slate-800 rounded-md py-2">
+                <div className="text-xs text-slate-500">Total sent</div>
+                <div className="text-lg font-semibold text-sky-400">${data.totals.sentKBs.toFixed(2)} KB/s</div>
+              </div>
+              <div className="bg-slate-950/50 border border-slate-800 rounded-md py-2">
+                <div className="text-xs text-slate-500">Total recv</div>
+                <div className="text-lg font-semibold text-emerald-400">${data.totals.recvKBs.toFixed(2)} KB/s</div>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs font-mono">
+                <thead className="text-slate-500 text-left">
+                  <tr><th className="py-1 px-2">Program</th><th className="py-1 px-2 text-right">Sent KB/s</th><th className="py-1 px-2 text-right">Recv KB/s</th></tr>
+                </thead>
+                <tbody>
+                  ${data.processes.map((p, i) => html`
+                    <tr key=${i} className="border-t border-slate-800">
+                      <td className="py-1 px-2 text-slate-300 truncate max-w-md">${p.program}</td>
+                      <td className="py-1 px-2 text-right text-sky-400">${p.sentKBs.toFixed(2)}</td>
+                      <td className="py-1 px-2 text-right text-emerald-400">${p.recvKBs.toFixed(2)}</td>
+                    </tr>
+                  `)}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `}
+      <//>
+    `;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // PM2 / Docker raw-output modals — opened from the clickable counters on
+  // each card. Body is a <pre> block so the table layout produced by
+  // `sudo pm2 status` / `sudo docker ps` survives intact.
+  // ──────────────────────────────────────────────────────────────────────────
+  function CommandOutputModal({ open, onClose, title, subtitle, fetchUrl }) {
+    const [data, setData] = useState(null);
+    const [loading, setLoading] = useState(false);
+    const [tick, setTick] = useState(0);
+
+    useEffect(() => {
+      if (!open) return;
+      let cancelled = false;
+      setLoading(true);
+      setData(null);
+      api(fetchUrl)
+        .then((d) => { if (!cancelled) setData(d); })
+        .catch((e) => { if (!cancelled) setData({ error: e.message }); })
+        .finally(() => { if (!cancelled) setLoading(false); });
+      return () => { cancelled = true; };
+    }, [open, fetchUrl, tick]);
+
+    const refresh = () => setTick((t) => t + 1);
+
+    const out = data && (data.stdout || '');
+    const err = data && (data.stderr || '');
+    return html`
+      <${Modal} open=${open} onClose=${onClose} title=${title} size="xl">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="text-xs text-slate-500 font-mono truncate">
+              ${subtitle}
+              ${data && !data.error && html`
+                <span className="ml-2 text-slate-600">
+                  · code ${data.code}${data.durationMs != null ? ` · ${data.durationMs} ms` : ''}${data.ranAt ? ` · ${fmtClock(data.ranAt)}` : ''}
+                </span>
+              `}
+            </div>
+            <${Button} size="sm" variant="ghost" onClick=${refresh} disabled=${loading}>
+              ${loading ? '↻ Loading…' : '↻ Refresh'}
+            <//>
+          </div>
+          ${loading
+            ? html`<div className="text-slate-400 font-mono text-xs">Running command on device…</div>`
+            : data?.error
+              ? html`<div className="text-rose-400 font-mono text-xs">${data.error}</div>`
+              : data && html`
+                <pre className="bg-slate-950 border border-slate-800 rounded p-3 text-slate-200 font-mono text-[11px] leading-snug whitespace-pre overflow-x-auto max-h-[60vh] overflow-y-auto">${out || '(no stdout)'}</pre>
+                ${err && html`
+                  <div>
+                    <div className="text-xs text-slate-500 mb-1">stderr</div>
+                    <pre className="bg-slate-950 border border-rose-900/40 rounded p-3 text-rose-300 font-mono text-[11px] leading-snug whitespace-pre overflow-x-auto max-h-40 overflow-y-auto">${err}</pre>
+                  </div>
+                `}
+              `}
+        </div>
+      <//>
+    `;
+  }
+
+  function Pm2StatusModal({ deviceId, deviceName, open, onClose }) {
+    return html`
+      <${CommandOutputModal}
+        open=${open}
+        onClose=${onClose}
+        title=${`PM2 Status — ${deviceName}`}
+        subtitle="$ sudo pm2 status"
+        fetchUrl=${`/api/monitor/${deviceId}/pm2/status`}
+      />
+    `;
+  }
+
+  function DockerPsModal({ deviceId, deviceName, open, onClose }) {
+    return html`
+      <${CommandOutputModal}
+        open=${open}
+        onClose=${onClose}
+        title=${`Docker Containers — ${deviceName}`}
+        subtitle="$ sudo docker ps"
+        fetchUrl=${`/api/monitor/${deviceId}/docker/ps`}
+      />
+    `;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Projects management modal — opened from the "+ Project" header button.
+  // Lists all registered projects with their stats (location count, device
+  // count) and supports add / rename / delete. Renames cascade through to
+  // devices.project_name on the backend.
+  // ──────────────────────────────────────────────────────────────────────────
+  function ProjectsModal({ open, onClose, projects, onChanged, focusAdd }) {
+    const [editingId, setEditingId] = useState(null);
+    const [editName, setEditName] = useState('');
+    const [editDesc, setEditDesc] = useState('');
+    const [busy, setBusy] = useState(null);
+    const [err, setErr] = useState(null);
+
+    // Reset internal form state every time the modal closes/opens so a stale
+    // edit from a previous session doesn't leak in.
+    useEffect(() => {
+      if (!open) {
+        setEditingId(null);
+        setEditName('');
+        setEditDesc('');
+        setErr(null);
+      } else if (focusAdd) {
+        // "+ New project…" entry from the device form jumps straight here:
+        // open the inline create row so the operator types the new name and
+        // saves without an extra click.
+        setEditingId('new');
+        setEditName('');
+        setEditDesc('');
+      }
+    }, [open, focusAdd]);
+
+    const startNew = () => { setEditingId('new'); setEditName(''); setEditDesc(''); setErr(null); };
+    const startEdit = (p) => { setEditingId(p.id); setEditName(p.name); setEditDesc(p.description || ''); setErr(null); };
+    const cancelEdit = () => { setEditingId(null); setErr(null); };
+
+    const save = async () => {
+      const name = editName.trim();
+      if (!name) { setErr('Nama project wajib diisi.'); return; }
+      setBusy('save'); setErr(null);
+      try {
+        if (editingId === 'new') {
+          await api('/api/projects', { method: 'POST', body: { name, description: editDesc || null } });
+        } else {
+          await api(`/api/projects/${editingId}`, { method: 'PATCH', body: { name, description: editDesc || null } });
+        }
+        setEditingId(null);
+        setEditName('');
+        setEditDesc('');
+        onChanged && (await onChanged());
+      } catch (e) {
+        setErr(e.message || 'gagal menyimpan project');
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    const remove = async (p) => {
+      if (!confirm(`Hapus project "${p.name}"?\n\nProject hanya bisa dihapus kalau tidak ada device yang masih terdaftar di dalamnya.`)) return;
+      setBusy(`del-${p.id}`);
+      setErr(null);
+      try {
+        await api(`/api/projects/${p.id}`, { method: 'DELETE' });
+        onChanged && (await onChanged());
+      } catch (e) {
+        setErr(e.message || 'gagal menghapus');
+      } finally {
+        setBusy(null);
+      }
+    };
+
+    return html`
+      <${Modal} open=${open} onClose=${onClose} title="Projects" size="lg">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs text-slate-500">
+              Daftar project. Project pengelompokkan device pada dashboard utama.
+            </div>
+            <${Button} size="sm" variant="primary" onClick=${startNew} disabled=${editingId === 'new'}>
+              + New project
+            <//>
+          </div>
+          ${err && html`<div className="text-rose-400 text-sm bg-rose-950/30 border border-rose-900/50 rounded px-3 py-2">${err}</div>`}
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="text-slate-500 text-xs uppercase tracking-wide">
+                <tr className="border-b border-slate-800">
+                  <th className="text-left py-2 px-2">Project</th>
+                  <th className="text-right py-2 px-2">Lokasi</th>
+                  <th className="text-right py-2 px-2">Device</th>
+                  <th className="text-right py-2 px-2">Aksi</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${editingId === 'new' && html`
+                  <tr className="border-b border-slate-800 bg-sky-950/20">
+                    <td className="py-2 px-2" colSpan=${3}>
+                      <div className="space-y-2">
+                        <input
+                          autoFocus
+                          value=${editName}
+                          onChange=${(e) => setEditName(e.target.value)}
+                          placeholder="Nama project (contoh: Pegadaian, Warung Sinar Jaya)"
+                          className="w-full bg-slate-950 border border-slate-700 rounded-md px-3 py-1.5 text-sm text-slate-200"
+                        />
+                        <input
+                          value=${editDesc}
+                          onChange=${(e) => setEditDesc(e.target.value)}
+                          placeholder="Deskripsi singkat (opsional)"
+                          className="w-full bg-slate-950 border border-slate-700 rounded-md px-3 py-1.5 text-xs text-slate-300"
+                        />
+                      </div>
+                    </td>
+                    <td className="py-2 px-2 text-right whitespace-nowrap">
+                      <${Button} size="sm" variant="ghost" onClick=${cancelEdit} disabled=${busy === 'save'}>Cancel<//>
+                      ${' '}
+                      <${Button} size="sm" variant="primary" onClick=${save} disabled=${busy === 'save'}>
+                        ${busy === 'save' ? 'Saving…' : 'Create'}
+                      <//>
+                    </td>
+                  </tr>
+                `}
+                ${(projects || []).map((p) => editingId === p.id ? html`
+                  <tr key=${p.id} className="border-b border-slate-800 bg-amber-950/10">
+                    <td className="py-2 px-2" colSpan=${3}>
+                      <div className="space-y-2">
+                        <input
+                          autoFocus
+                          value=${editName}
+                          onChange=${(e) => setEditName(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-700 rounded-md px-3 py-1.5 text-sm text-slate-200"
+                        />
+                        <input
+                          value=${editDesc}
+                          onChange=${(e) => setEditDesc(e.target.value)}
+                          placeholder="Deskripsi (opsional)"
+                          className="w-full bg-slate-950 border border-slate-700 rounded-md px-3 py-1.5 text-xs text-slate-300"
+                        />
+                        <div className="text-[11px] text-amber-400/80">
+                          Mengubah nama akan otomatis update semua device yang terdaftar di project ini.
+                        </div>
+                      </div>
+                    </td>
+                    <td className="py-2 px-2 text-right whitespace-nowrap">
+                      <${Button} size="sm" variant="ghost" onClick=${cancelEdit} disabled=${busy === 'save'}>Cancel<//>
+                      ${' '}
+                      <${Button} size="sm" variant="primary" onClick=${save} disabled=${busy === 'save'}>
+                        ${busy === 'save' ? 'Saving…' : 'Save'}
+                      <//>
+                    </td>
+                  </tr>
+                ` : html`
+                  <tr key=${p.id} className="border-b border-slate-800/60 hover:bg-slate-900/40">
+                    <td className="py-2 px-2">
+                      <div className="text-slate-200 font-medium">${p.name}</div>
+                      ${p.description && html`<div className="text-[11px] text-slate-500 truncate max-w-md">${p.description}</div>`}
+                    </td>
+                    <td className="py-2 px-2 text-right font-mono text-slate-300">${p.locationCount ?? 0}</td>
+                    <td className="py-2 px-2 text-right font-mono text-slate-300">${p.deviceCount ?? 0}</td>
+                    <td className="py-2 px-2 text-right whitespace-nowrap">
+                      <${Button} size="sm" variant="ghost" onClick=${() => startEdit(p)}>✎ Edit<//>
+                      ${' '}
+                      <${Button}
+                        size="sm"
+                        variant="danger"
+                        onClick=${() => remove(p)}
+                        disabled=${busy === `del-${p.id}` || (p.deviceCount ?? 0) > 0}
+                        title=${(p.deviceCount ?? 0) > 0 ? `Hapus dulu ${p.deviceCount} device-nya` : 'Hapus project'}
+                      >
+                        🗑
+                      <//>
+                    </td>
+                  </tr>
+                `)}
+                ${(!projects || projects.length === 0) && editingId !== 'new' && html`
+                  <tr><td colSpan=${4} className="py-6 text-center text-slate-500 text-sm">
+                    Belum ada project. Klik "+ New project" untuk mulai.
+                  </td></tr>
+                `}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      <//>
+    `;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Device card
+  // ──────────────────────────────────────────────────────────────────────────
+  function DeviceCard({ device, snapshot, onEdit, onDelete, onRefresh }) {
+    const [expanded, setExpanded] = useState(false);
+    const [showCron, setShowCron] = useState(false);
+    const [showNethogs, setShowNethogs] = useState(false);
+    const [showPm2, setShowPm2] = useState(false);
+    const [showDocker, setShowDocker] = useState(false);
+    const [busy, setBusy] = useState(null);
+
+    const snap = snapshot || {};
+    const ad = snap.utilization && (snap.anydesk || {});
+    const anydesk = snap.anydesk || {};
+    const adOn = anydesk.status === 'on';
+    const u = snap.utilization || {};
+    const procs = snap.processes || {};
+    const net = snap.network || {};
+
+    const totalNetBps = Object.values(net.interfaces || {})
+      .reduce((acc, x) => acc + (x.rxBps || 0) + (x.txBps || 0), 0);
+
+    // Smart restart: backend pre-checks `systemctl is-active <unit>` and
+    // `anydesk --get-id`; if service is failed/inactive OR id is 0/empty,
+    // it auto-recovers by running `sudo service <unit> start` instead of
+    // `restart`. Confirm + alert text follow the chosen branch.
+    const restart = async () => {
+      const willStart = !adOn || !anydesk.id || anydesk.id === '0';
+      const verb = willStart ? 'Start (auto-recover)' : 'Restart';
+      const note = willStart
+        ? '\n\nDetected: AnyDesk service is OFF or ID is 0.\nWill run: sudo service anydesk start'
+        : '\n\nWill run: sudo service anydesk restart';
+      if (!confirm(`${verb} AnyDesk service on this device?${note}`)) return;
+      setBusy('restart');
+      try {
+        const r = await api(`/api/monitor/${device.id}/anydesk/restart`, { method: 'POST' });
+        const actionLabel = r.action === 'start' ? 'Auto-recovery (start)' : (r.action === 'restart' ? 'Restart' : 'AnyDesk');
+        const ok = r.code === 0;
+        const pre = r.precheck || {};
+        const preLine = (pre.active || pre.id != null)
+          ? `Precheck: active=${pre.active || '?'} id=${pre.id || '?'}\n`
+          : '';
+        alert(`${actionLabel} ${ok ? 'OK' : `failed (code ${r.code})`}\n${preLine}${r.stdout || r.stderr || ''}`);
+        onRefresh && onRefresh();
+      } catch (e) { alert(`Restart failed: ${e.message}`); }
+      finally { setBusy(null); }
+    };
+
+    // Run `sudo docker ps -q | wc -l` exactly once with the stored password.
+    // Surfaces three things to the operator so they can answer "is my password right?":
+    //   1. dockerCount (the number)
+    //   2. whoami (which SSH user we logged in as)
+    //   3. sudo -n -l output (what sudoers thinks this user can do)
+    const testSudo = async () => {
+      setBusy('sudoTest');
+      try {
+        // First, fetch /sudo/info so we can show whether one is configured at all.
+        const info = await api(`/api/monitor/${device.id}/sudo/info`);
+        if (!info.configured) {
+          alert(
+            `No sudo password configured for "${device.projectName}".\n\n` +
+              `→ Click "✎ Edit" and fill the "Sudo Password" field, or set a global one via:\n` +
+              `  docker compose exec api node scripts/set-sudo-password.js`,
+          );
+          return;
+        }
+        const r = await api(`/api/monitor/${device.id}/sudo/test`, { method: 'POST' });
+        // Diagnose the result so the user gets a plain-language verdict instead
+        // of having to read three numbers and decide what they mean themselves.
+        let verdict;
+        if (r.ok) {
+          verdict = `✅ SUDO WORKS — ${r.dockerCount} container(s) running`;
+        } else if (/password is required/i.test(r.dockerStderr || '')) {
+          verdict = `❌ SUDO CACHE NOT HONORED — sudoers likely has timestamp_timeout=0\n   or a NOPASSWD: rule that doesn't cover \`docker\`.\n   The earlier \`sudo -S -v\` succeeded but \`sudo -n\` was still rejected.`;
+        } else if (/incorrect password/i.test(r.dockerStderr || '')) {
+          verdict = `❌ WRONG PASSWORD — re-enter via "✎ Edit"`;
+        } else {
+          verdict = `⚠️  UNCLEAR — see fields below`;
+        }
+        const lines = [
+          `🔑 Sudo test for "${device.projectName}"`,
+          `   source: ${info.source}    pwd length: ${info.length}    duration: ${r.durationMs}ms`,
+          ``,
+          verdict,
+          ``,
+          `→ sudo docker ps -q | wc -l`,
+          `   stdout: ${r.dockerStdout || '(empty)'}    parsed = ${r.dockerCount === null ? '(?)' : r.dockerCount}`,
+          `   stderr: ${r.dockerStderr || '(empty)'}`,
+          ``,
+          `→ docker ps -q | wc -l   (no sudo, baseline)`,
+          `   = ${r.dockerCountWithoutSudo === null ? '(?)' : r.dockerCountWithoutSudo}`,
+          ``,
+          `→ whoami: ${r.whoami || '(empty)'}`,
+          ``,
+          `→ sudo -n -l (would-cache check, first 5 lines):`,
+          (r.sudoNonInteractive || '(empty)').split('\n').map((l) => '   ' + l).join('\n'),
+        ];
+        alert(lines.join('\n'));
+      } catch (e) {
+        // 401 = SUDO_AUTH_FAILED, 412 = no password configured
+        if (e.message.includes('401') || /sudo authentication failed/i.test(e.message)) {
+          alert(
+            `❌ Sudo authentication failed for "${device.projectName}".\n\n` +
+              `The stored password was rejected by the remote host.\n` +
+              `→ Click "✎ Edit" and re-enter the correct sudo password.`,
+          );
+        } else {
+          alert(`Sudo test failed: ${e.message}`);
+        }
+      } finally { setBusy(null); }
+    };
+
+    // Per-device "Refresh All" — runs reach + metrics + digipos for THIS
+    // device immediately, bypassing the cron cadence. Used when an operator
+    // wants a single branch's data right now without refreshing every other
+    // branch (which would be wasteful).
+    const forceRefresh = async () => {
+      setBusy('refresh');
+      try {
+        const r = await api(`/api/monitor/${device.id}/refresh`, { method: 'POST' });
+        onRefresh && onRefresh();
+        const s = r.refreshSummary || {};
+        const dur = s.durationMs != null ? `${(s.durationMs / 1000).toFixed(1)}s` : '?';
+        const tone = (s.reach === 'fulfilled' && s.metrics === 'fulfilled') ? '✅' : '⚠️';
+        // Quietly log to console — avoid noisy alert() on every click.
+        console.log(`[${device.projectName}] ${tone} refresh-all done in ${dur} · reach=${s.reach} metrics=${s.metrics} digipos=${s.digipos}`);
+      }
+      catch (e) { alert(`Refresh All failed for "${device.projectName}":\n${e.message}`); }
+      finally { setBusy(null); }
+    };
+
+    const del = async () => {
+      if (!confirm(`Delete device "${device.projectName}" (${device.vpnIp})? This is irreversible.`)) return;
+      try { await api(`/api/devices/${device.id}`, { method: 'DELETE' }); onDelete && onDelete(); }
+      catch (e) { alert(`Delete failed: ${e.message}`); }
+    };
+
+    // online/offline = reachability tick result (TCP probe to vpnIp:sshPort,
+    // refreshed every 5 min by the backend). Falls back to SSH-poll success
+    // if reach data isn't in the snapshot yet (very first load).
+    const isReachable = (snap.online != null) ? snap.online : (snap.ok !== false);
+    const offline = !snapshot || !isReachable;
+    const latencyLabel = snap.latencyMs != null
+      ? `${snap.latencyMs} ms`
+      : snap.reachError ? snap.reachError : '';
+
+    return html`
+      <${Card} className=${cls('overflow-hidden transition-all', offline && 'border-rose-900/50')}>
+        <div className="p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 mb-1">
+                <h3 className="text-base font-semibold text-slate-100 truncate">${device.projectName}</h3>
+                ${offline
+                  ? html`<${Badge} tone="rose" dot=${true} title=${`Last checked: ${snap.reachAt ? timeAgo(snap.reachAt) : 'never'} · ${latencyLabel}`}>offline<//>`
+                  : html`<${Badge} tone="emerald" dot=${true} title=${`Last checked: ${snap.reachAt ? timeAgo(snap.reachAt) : 'never'} · ${latencyLabel}`}>online${snap.latencyMs != null ? html` <span className="opacity-70">· ${snap.latencyMs}ms</span>` : ''}<//>`}
+              </div>
+              <div className="text-xs text-slate-500 flex items-center gap-2 flex-wrap">
+                ${device.location && html`<span>📍 ${device.location}</span>`}
+                <span className="font-mono">${device.vpnIp}:${device.sshPort}</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1 flex items-center gap-2 flex-wrap">
+                ${snap.updatedAt && html`
+                  <span
+                    className="inline-flex items-center gap-1"
+                    title=${`Last metrics poll: ${new Date(snap.updatedAt).toLocaleString()} (${timeAgo(snap.updatedAt)})`}
+                  >
+                    🕒 <span className="font-mono text-slate-300">${fmtClock(snap.updatedAt)}</span>
+                    <span className="text-slate-600">· ${timeAgo(snap.updatedAt)}</span>
+                  </span>
+                `}
+                ${snap.reachAt && html`
+                  <span
+                    className="inline-flex items-center gap-1 text-slate-600"
+                    title=${`Last reachability check: ${new Date(snap.reachAt).toLocaleString()} (${timeAgo(snap.reachAt)})`}
+                  >
+                    · ping <span className="font-mono">${fmtClock(snap.reachAt)}</span>
+                  </span>
+                `}
+              </div>
+            </div>
+            <button
+              onClick=${() => setExpanded(!expanded)}
+              className="text-slate-400 hover:text-slate-200 text-sm flex items-center gap-1"
+              title=${expanded ? 'Collapse' : 'Expand'}
+            >
+              ${expanded ? '▼' : '▶'}
+            </button>
+          </div>
+
+          <div className="mt-3 grid grid-cols-3 gap-2">
+            <div className="bg-slate-950/50 rounded-md px-2 py-1.5 border border-slate-800">
+              <div className="text-[10px] uppercase tracking-wide text-slate-500">CPU</div>
+              <div className="text-sm font-semibold text-slate-200">${fmtPct(u.cpu?.percent)}</div>
+            </div>
+            <div className="bg-slate-950/50 rounded-md px-2 py-1.5 border border-slate-800">
+              <div className="text-[10px] uppercase tracking-wide text-slate-500">RAM</div>
+              <div className="text-sm font-semibold text-slate-200">${fmtPct(u.ram?.percent)}</div>
+            </div>
+            <div className="bg-slate-950/50 rounded-md px-2 py-1.5 border border-slate-800">
+              <div className="text-[10px] uppercase tracking-wide text-slate-500">Net</div>
+              <div className="text-sm font-semibold text-slate-200">${fmtBps(totalNetBps)}</div>
+            </div>
+          </div>
+
+          <div className="mt-3 flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick=${(e) => { e.stopPropagation(); setShowPm2(true); }}
+                title="Click to view 'sudo pm2 status' output"
+                className=${cls(
+                  'inline-flex items-center gap-1 px-2 py-1 rounded-md border transition-colors cursor-pointer',
+                  (procs.pm2?.total ?? 0) > 0 && (procs.pm2?.running ?? 0) < (procs.pm2?.total ?? 0)
+                    ? 'border-rose-700/50 bg-rose-900/20 text-rose-300 hover:bg-rose-900/40'
+                    : 'border-slate-700/50 bg-slate-900/40 text-slate-300 hover:bg-slate-800/60',
+                )}
+              >
+                <span>📦</span>
+                <span className="font-mono font-medium">${procs.pm2?.running ?? 0}/${procs.pm2?.total ?? 0}</span>
+              </button>
+              <button
+                type="button"
+                onClick=${(e) => { e.stopPropagation(); setShowDocker(true); }}
+                title="Click to view 'sudo docker ps' output"
+                className=${cls(
+                  'inline-flex items-center gap-1 px-2 py-1 rounded-md border transition-colors cursor-pointer',
+                  (procs.docker?.total ?? 0) > 0 && (procs.docker?.running ?? 0) < (procs.docker?.total ?? 0)
+                    ? 'border-rose-700/50 bg-rose-900/20 text-rose-300 hover:bg-rose-900/40'
+                    : 'border-slate-700/50 bg-slate-900/40 text-slate-300 hover:bg-slate-800/60',
+                )}
+              >
+                <span>🐳</span>
+                <span className="font-mono font-medium">${procs.docker?.running ?? 0}/${procs.docker?.total ?? 0}</span>
+              </button>
+            </div>
+            <button
+              onClick=${restart}
+              className=${cls('inline-flex items-center gap-1.5 px-2 py-1 text-xs rounded-md font-mono border transition-colors',
+                adOn ? 'border-emerald-700/50 bg-emerald-900/20 text-emerald-300 hover:bg-emerald-900/40'
+                     : 'border-rose-700/50 bg-rose-900/20 text-rose-300 hover:bg-rose-900/40')}
+              disabled=${busy === 'restart'}
+              title=${adOn && anydesk.id ? 'Click to restart AnyDesk service' : 'Click to auto-recover AnyDesk (sudo service anydesk start)'}
+            >
+              <span className=${cls('w-1.5 h-1.5 rounded-full', adOn ? 'bg-emerald-400 animate-pulse-slow' : 'bg-rose-400')}/>
+              ${anydesk.id || 'No ID'}
+              <span className="ml-1 text-[10px] opacity-70">${busy === 'restart' ? '…' : '↻'}</span>
+            </button>
+          </div>
+        </div>
+
+        ${expanded && html`
+          <div className="border-t border-slate-800 p-4 space-y-5 bg-slate-950/30">
+            <section>
+              <h4 className="text-xs uppercase tracking-wide text-slate-500 font-semibold mb-2">Utilization</h4>
+              <${UtilizationPanel} util=${u}/>
+            </section>
+            <section>
+              <h4 className="text-xs uppercase tracking-wide text-slate-500 font-semibold mb-2">Processes</h4>
+              <${ProcessesPanel}
+                procs=${procs}
+                onShowPm2=${() => setShowPm2(true)}
+                onShowDocker=${() => setShowDocker(true)}
+              />
+            </section>
+            <section>
+              <h4 className="text-xs uppercase tracking-wide text-slate-500 font-semibold mb-2">Network</h4>
+              <${NetworkPanel} net=${net} deviceId=${device.id} onNethogs=${() => setShowNethogs(true)}/>
+            </section>
+            <section>
+              <h4 className="text-xs uppercase tracking-wide text-slate-500 font-semibold mb-2">Daily Usage</h4>
+              <${UsageChart} deviceId=${device.id}/>
+            </section>
+            <section>
+              <h4 className="text-xs uppercase tracking-wide text-slate-500 font-semibold mb-2">Digipos</h4>
+              <${DigiposPanel} deviceId=${device.id}/>
+            </section>
+            <section className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800">
+              <div className="flex gap-2 flex-wrap">
+                <${Button} size="sm" variant="ghost" onClick=${() => setShowCron(true)}>📋 Cronjobs<//>
+                <${Button}
+                  size="sm"
+                  variant="ghost"
+                  onClick=${forceRefresh}
+                  disabled=${busy === 'refresh'}
+                  title="Run reach + metrics + digipos for this branch only (real-time refresh)"
+                >${busy === 'refresh' ? '↻ Refreshing all…' : '↻ Refresh All'}<//>
+                <${Button} size="sm" variant="ghost" onClick=${testSudo} disabled=${busy === 'sudoTest'} title="Run 'sudo docker ps -q | wc -l' with the stored password and show the result">${busy === 'sudoTest' ? '🔑 Testing…' : '🔑 Test Sudo'}<//>
+              </div>
+              <div className="flex gap-2">
+                <${Button} size="sm" variant="ghost" onClick=${onEdit}>✎ Edit<//>
+                <${Button} size="sm" variant="danger" onClick=${del}>🗑 Delete<//>
+              </div>
+            </section>
+          </div>
+        `}
+      <//>
+      <${CronjobModal} deviceId=${device.id} open=${showCron} onClose=${() => setShowCron(false)}/>
+      <${NethogsModal} deviceId=${device.id} open=${showNethogs} onClose=${() => setShowNethogs(false)}/>
+      <${Pm2StatusModal} deviceId=${device.id} deviceName=${device.projectName} open=${showPm2} onClose=${() => setShowPm2(false)}/>
+      <${DockerPsModal} deviceId=${device.id} deviceName=${device.projectName} open=${showDocker} onClose=${() => setShowDocker(false)}/>
+    `;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // Project group — collapsible row on the main dashboard. Default state is
+  // COLLAPSED: only the group header is visible (name, location count, device
+  // count, online/offline). Clicking the header expands it and reveals every
+  // DeviceCard belonging to that project.
+  // ──────────────────────────────────────────────────────────────────────────
+  function ProjectGroup({
+    project,
+    devices,
+    snapshots,
+    expanded,
+    onToggle,
+    onEdit,
+    onDelete,
+    onRefresh,
+  }) {
+    // Aggregate stats for the header (collapsed state needs to summarise
+    // everything inside without rendering child cards).
+    const stats = useMemo(() => {
+      let online = 0, offline = 0;
+      const locs = new Set();
+      for (const d of devices) {
+        if (d.location && d.location.trim()) locs.add(d.location.trim());
+        const s = snapshots[d.id];
+        const isOn = (s?.online != null) ? s.online : !!s?.ok;
+        if (isOn) online += 1; else offline += 1;
+      }
+      return { online, offline, locations: locs.size, devices: devices.length };
+    }, [devices, snapshots]);
+
+    const allDown = stats.devices > 0 && stats.online === 0;
+    const anyDown = stats.offline > 0;
+
+    return html`
+      <section className=${cls(
+        'border rounded-xl overflow-hidden transition-colors',
+        allDown ? 'border-rose-900/60 bg-rose-950/10'
+          : anyDown ? 'border-amber-900/40 bg-slate-900/40'
+          : 'border-slate-800 bg-slate-900/40',
+      )}>
+        <button
+          type="button"
+          onClick=${onToggle}
+          className="w-full flex items-center justify-between gap-3 px-4 py-3 hover:bg-slate-900/60 transition-colors text-left"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <span className=${cls('text-slate-400 text-sm transition-transform inline-block', expanded && 'rotate-90')}>▶</span>
+            <span className="text-2xl">📁</span>
+            <div className="min-w-0">
+              <div className="text-base font-semibold text-slate-100 truncate">${project.name || '(no project)'}</div>
+              <div className="text-[11px] text-slate-500">
+                📍 ${stats.locations} lokasi · 📡 ${stats.devices} perangkat
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 text-sm font-mono">
+            <span className=${cls('inline-flex items-center gap-1', stats.online > 0 ? 'text-emerald-300' : 'text-slate-500')}>
+              <span className=${cls('w-2 h-2 rounded-full', stats.online > 0 ? 'bg-emerald-400' : 'bg-slate-600')}/>
+              ${stats.online}
+            </span>
+            <span className=${cls('inline-flex items-center gap-1', stats.offline > 0 ? 'text-rose-300' : 'text-slate-500')}>
+              <span className=${cls('w-2 h-2 rounded-full', stats.offline > 0 ? 'bg-rose-400' : 'bg-slate-600')}/>
+              ${stats.offline}
+            </span>
+          </div>
+        </button>
+        ${expanded && html`
+          <div className="border-t border-slate-800 p-4 bg-slate-950/40">
+            ${devices.length === 0 ? html`
+              <div className="text-center py-6 text-slate-500 text-sm">
+                Belum ada device terdaftar di project ini.
+              </div>
+            ` : html`
+              <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
+                ${devices.map((d) => html`
+                  <${DeviceCard}
+                    key=${d.id}
+                    device=${d}
+                    snapshot=${snapshots[d.id]}
+                    onEdit=${() => onEdit(d)}
+                    onDelete=${onDelete}
+                    onRefresh=${onRefresh}
+                  />
+                `)}
+              </div>
+            `}
+          </div>
+        `}
+      </section>
+    `;
+  }
+
+  // ──────────────────────────────────────────────────────────────────────────
+  // App shell
+  // ──────────────────────────────────────────────────────────────────────────
+  function Toast({ msg, tone, onClose }) {
+    useEffect(() => { const t = setTimeout(onClose, 4000); return () => clearTimeout(t); }, [onClose]);
+    const tones = { error: 'border-rose-700/60 bg-rose-950/90 text-rose-200', info: 'border-sky-700/60 bg-sky-950/90 text-sky-200', success: 'border-emerald-700/60 bg-emerald-950/90 text-emerald-200' };
+    return html`<div className=${cls('fixed bottom-4 right-4 px-4 py-2 rounded-md border shadow-lg text-sm z-50', tones[tone] || tones.info)}>${msg}</div>`;
+  }
+
+  function App() {
+    const [devices, setDevices] = useState([]);
+    const [snapshots, setSnapshots] = useState({});  // deviceId -> snapshot
+    const [projects, setProjects] = useState([]);    // project registry (with stats)
+    const [showAdd, setShowAdd] = useState(false);
+    const [editing, setEditing] = useState(null);    // device or null
+    const [toast, setToast] = useState(null);
+    const [lastUpdate, setLastUpdate] = useState(null);
+    const [polling, setPolling] = useState(false);
+    const [bootError, setBootError] = useState(null);
+    // Projects modal: opens from "+ Project" button OR when a user picks the
+    // "+ New project…" entry inside the device form. `focusAdd` tells the
+    // modal to open straight to the inline create row in the latter case.
+    const [showProjects, setShowProjects] = useState(false);
+    const [projectsFocusAdd, setProjectsFocusAdd] = useState(false);
+    // Set of project NAMES that are currently expanded. Default = empty so
+    // every group lands collapsed (per spec: "Ketika grouping diklik, baru
+    // seluruh tampilan device sesuai grouping tersebut muncul").
+    const [expandedProjects, setExpandedProjects] = useState(() => new Set());
+    const toggleProject = useCallback((name) => {
+      setExpandedProjects((prev) => {
+        const next = new Set(prev);
+        if (next.has(name)) next.delete(name); else next.add(name);
+        return next;
+      });
+    }, []);
+
+    const refresh = useCallback(async () => {
+      setPolling(true);
+      try {
+        const list = await api('/api/monitor');  // [{id, projectName, vpnIp, snapshot, ...}]
+        setDevices(list.map(({ snapshot, ...d }) => d));
+        const map = {};
+        for (const r of list) if (r.snapshot) map[r.id] = r.snapshot;
+        setSnapshots(map);
+        setLastUpdate(new Date());
+        setBootError(null);
+      } catch (e) {
+        setBootError(e.message);
+      } finally {
+        setPolling(false);
+      }
+    }, []);
+
+    // Also fetch full device list (for fields like digiposCodes/interfaces not included in /api/monitor)
+    const refreshDevices = useCallback(async () => {
+      try { setDevices(await api('/api/devices')); } catch { /* ignore */ }
+    }, []);
+
+    // Project registry — list with stats (deviceCount, locationCount). Used
+    // by the grouped landing page AND the project picker inside DeviceForm.
+    const refreshProjects = useCallback(async () => {
+      try { setProjects(await api('/api/projects')); } catch { /* ignore */ }
+    }, []);
+
+    // "Refresh All" trigger: kicks reach + metrics + digipos ticks server-side
+    // for every device, then re-fetches snapshots so the UI lands on fresh
+    // data. Use sparingly — runs SSH against every device.
+    const [refreshingAll, setRefreshingAll] = useState(false);
+    const refreshAll = useCallback(async () => {
+      if (refreshingAll) return;
+      if (!confirm('Run all dashboard services for every device now?\n\nThis triggers reachability + SSH metrics + Digipos ticks immediately.')) return;
+      setRefreshingAll(true);
+      try {
+        const r = await api('/api/monitor/refresh-all', { method: 'POST' });
+        await refresh();
+        setToast({
+          msg: `Refreshed ${r.devices} device(s) in ${(r.durationMs / 1000).toFixed(1)}s · reach=${r.reach} metrics=${r.metrics} digipos=${r.digipos}`,
+          tone: 'success',
+        });
+      } catch (e) {
+        setToast({ msg: `Refresh All failed: ${e.message}`, tone: 'error' });
+      } finally {
+        setRefreshingAll(false);
+      }
+    }, [refresh, refreshingAll]);
+
+    useEffect(() => {
+      refresh(); refreshDevices(); refreshProjects();
+      const t = setInterval(refresh, POLL_MS);
+      return () => clearInterval(t);
+    }, [refresh, refreshDevices, refreshProjects]);
+
+    const addDevice = async (payload) => {
+      await api('/api/devices', { method: 'POST', body: payload });
+      setShowAdd(false);
+      setToast({ msg: `Device "${payload.projectName}" registered`, tone: 'success' });
+      // Auto-expand the project the new device just joined so the operator
+      // immediately sees the card they registered (no extra click required).
+      setExpandedProjects((prev) => {
+        const next = new Set(prev);
+        if (payload.projectName) next.add(payload.projectName);
+        return next;
+      });
+      await refresh(); await refreshDevices(); await refreshProjects();
+    };
+
+    const editDevice = async (payload) => {
+      await api(`/api/devices/${editing.id}`, { method: 'PATCH', body: payload });
+      setEditing(null);
+      setToast({ msg: `Device updated`, tone: 'success' });
+      await refresh(); await refreshDevices(); await refreshProjects();
+    };
+
+    const totals = useMemo(() => {
+      let online = 0, offline = 0;
+      let pm2Running = 0, pm2Total = 0;
+      let dockerRunning = 0, dockerTotal = 0;
+      let netBps = 0;
+      for (const id of Object.keys(snapshots)) {
+        const s = snapshots[id];
+        // online/offline now follows the reachability tick (TCP probe to
+        // vpnIp:sshPort). Falls back to ssh-poll success if reach data is
+        // missing (cold cache, very first load before any reach tick).
+        const isOn = (s?.online != null) ? s.online : !!s?.ok;
+        if (isOn) online += 1; else offline += 1;
+        pm2Running    += s?.processes?.pm2?.running   || 0;
+        pm2Total      += s?.processes?.pm2?.total     || 0;
+        dockerRunning += s?.processes?.docker?.running || 0;
+        dockerTotal   += s?.processes?.docker?.total   || 0;
+        for (const x of Object.values(s?.network?.interfaces || {})) {
+          netBps += (x.rxBps || 0) + (x.txBps || 0);
+        }
+      }
+      return { online, offline, pm2Running, pm2Total, dockerRunning, dockerTotal, netBps };
+    }, [snapshots]);
+
+    // Group devices by project name. Projects with zero devices still appear
+    // (operator may have just created an empty project and is about to add
+    // its first device). Devices whose project no longer exists in the
+    // registry land in a synthesized "(unassigned)" bucket so nothing is
+    // ever hidden from the operator.
+    const grouped = useMemo(() => {
+      const byName = new Map();
+      // Seed buckets for every registered project (so empty projects show up).
+      for (const p of projects) {
+        byName.set(p.name, { project: p, devices: [] });
+      }
+      for (const d of devices) {
+        const name = d.projectName || '(unassigned)';
+        if (!byName.has(name)) {
+          byName.set(name, {
+            project: { id: null, name, deviceCount: 0, locationCount: 0 },
+            devices: [],
+          });
+        }
+        byName.get(name).devices.push(d);
+      }
+      // Stable sort: registered projects alphabetically; (unassigned) last.
+      return Array.from(byName.values()).sort((a, b) => {
+        if (a.project.name === '(unassigned)') return 1;
+        if (b.project.name === '(unassigned)') return -1;
+        return a.project.name.localeCompare(b.project.name, undefined, { sensitivity: 'base' });
+      });
+    }, [devices, projects]);
+
+    return html`
+      <div className="min-h-screen">
+        <header className="sticky top-0 z-30 bg-slate-950/90 backdrop-blur border-b border-slate-800">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex items-center gap-3">
+            <div className="flex items-center gap-2 mr-auto">
+              <span className="text-2xl">📡</span>
+              <h1 className="text-lg font-semibold text-slate-100">Monitoring Dashboard</h1>
+              <span className="hidden sm:inline text-xs text-slate-500 ml-2">multi-device · multi-project</span>
+            </div>
+            <div className="hidden sm:flex items-center gap-3 text-xs text-slate-400">
+              <span>🟢 ${totals.online}</span>
+              <span>🔴 ${totals.offline}</span>
+              <span className="text-slate-600">|</span>
+              <span title="PM2 services running / total across all devices" className=${cls('font-mono', totals.pm2Total > 0 && totals.pm2Running < totals.pm2Total && 'text-rose-300')}>📦 ${totals.pm2Running}/${totals.pm2Total}</span>
+              <span title="Docker containers running / total across all devices" className=${cls('font-mono', totals.dockerTotal > 0 && totals.dockerRunning < totals.dockerTotal && 'text-rose-300')}>🐳 ${totals.dockerRunning}/${totals.dockerTotal}</span>
+              <span className="text-slate-600">|</span>
+              <span>${fmtBps(totals.netBps)}</span>
+            </div>
+            <div className="text-xs text-slate-500 hidden md:block">
+              ${polling ? html`<span className="text-sky-400">↻ syncing</span>` : lastUpdate ? `synced ${timeAgo(lastUpdate.toISOString())}` : ''}
+            </div>
+            <${Button}
+              variant="ghost"
+              onClick=${refreshAll}
+              disabled=${refreshingAll}
+              title="Run reach + metrics + digipos for every device now (real-time refresh)"
+            >
+              ${refreshingAll ? '↻ Refreshing all…' : '↻ Refresh All'}
+            <//>
+            <${Button}
+              variant="ghost"
+              onClick=${() => { setProjectsFocusAdd(false); setShowProjects(true); }}
+              title="Kelola daftar project (tambah / edit / hapus)"
+            >
+              📁 Projects
+              <span className="ml-1 text-[10px] opacity-70">${projects.length}</span>
+            <//>
+            <${Button} variant="primary" onClick=${() => setShowAdd(true)}>+ Add Device<//>
+          </div>
+        </header>
+
+        <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
+          ${bootError && html`
+            <div className="mb-4 px-4 py-3 rounded-md border border-rose-800/50 bg-rose-950/40 text-rose-200 text-sm">
+              <strong>API error:</strong> ${bootError}
+            </div>
+          `}
+          ${grouped.length === 0 ? html`
+            <div className="text-center py-20">
+              <div className="text-5xl mb-3">📡</div>
+              <h2 className="text-xl font-semibold text-slate-200 mb-1">Belum ada project / device</h2>
+              <p className="text-slate-500 text-sm mb-5">Buat project dulu, lalu daftarkan device pertama untuk mulai monitoring.</p>
+              <div className="flex justify-center gap-2">
+                <${Button} variant="ghost" size="lg" onClick=${() => { setProjectsFocusAdd(true); setShowProjects(true); }}>📁 Buat project<//>
+                <${Button} variant="primary" size="lg" onClick=${() => setShowAdd(true)} disabled=${projects.length === 0} title=${projects.length === 0 ? 'Buat project dulu' : 'Daftarkan device baru'}>+ Tambah device<//>
+              </div>
+            </div>
+          ` : html`
+            <div className="space-y-3">
+              ${grouped.map(({ project, devices: groupDevices }) => html`
+                <${ProjectGroup}
+                  key=${project.id || project.name}
+                  project=${project}
+                  devices=${groupDevices}
+                  snapshots=${snapshots}
+                  expanded=${expandedProjects.has(project.name)}
+                  onToggle=${() => toggleProject(project.name)}
+                  onEdit=${(d) => setEditing(d)}
+                  onDelete=${() => { refresh(); refreshDevices(); refreshProjects(); }}
+                  onRefresh=${refresh}
+                />
+              `)}
+            </div>
+          `}
+        </main>
+
+        <${Modal} open=${showAdd} onClose=${() => setShowAdd(false)} title="Register New Device">
+          <${DeviceForm}
+            onSubmit=${addDevice}
+            onCancel=${() => setShowAdd(false)}
+            submitLabel="Register"
+            projects=${projects}
+            onAddProject=${() => { setProjectsFocusAdd(true); setShowProjects(true); }}
+          />
+        <//>
+        <${Modal} open=${!!editing} onClose=${() => setEditing(null)} title=${editing ? `Edit "${editing.projectName}"` : ''}>
+          ${editing && html`<${DeviceForm}
+            initial=${editing}
+            onSubmit=${editDevice}
+            onCancel=${() => setEditing(null)}
+            projects=${projects}
+            onAddProject=${() => { setProjectsFocusAdd(true); setShowProjects(true); }}
+          />`}
+        <//>
+        <${ProjectsModal}
+          open=${showProjects}
+          onClose=${() => { setShowProjects(false); setProjectsFocusAdd(false); }}
+          projects=${projects}
+          focusAdd=${projectsFocusAdd}
+          onChanged=${async () => { await refreshProjects(); await refreshDevices(); }}
+        />
+        ${toast && html`<${Toast} msg=${toast.msg} tone=${toast.tone} onClose=${() => setToast(null)}/>`}
+      </div>
+    `;
+  }
+
+  createRoot(document.getElementById('root')).render(html`<${App}/>`);
+  </script>
+</body>
+</html>

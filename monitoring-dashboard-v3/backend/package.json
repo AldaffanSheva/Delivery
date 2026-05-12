@@ -1,0 +1,36 @@
+{
+  "name": "monitoring-dashboard-backend",
+  "version": "1.0.0",
+  "description": "Node.js backend for SSH-based monitoring dashboard (Digipos, VPN traffic, AnyDesk, processes, utilization)",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "nodemon src/index.js",
+    "test": "node --test tests/",
+    "migrate": "node src/db/migrate.js",
+    "set-sudo-password": "node scripts/set-sudo-password.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.3.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.21.0",
+    "express-rate-limit": "^7.4.0",
+    "helmet": "^7.1.0",
+    "morgan": "^1.10.0",
+    "node-cache": "^5.1.2",
+    "node-cron": "^3.0.3",
+    "node-ssh": "^13.2.0",
+    "pino": "^9.4.0",
+    "pino-pretty": "^11.3.0",
+    "undici": "^6.19.8",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.4"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
